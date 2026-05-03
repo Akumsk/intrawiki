@@ -1,0 +1,53 @@
+version: '3.8'
+services:
+  otterwiki:
+    build: ./otterwiki
+    container_name: wiki-otterwiki
+    restart: unless-stopped
+    environment:
+      - OTTERWIKI_SECRET_KEY=${OTTERWIKI_SECRET_KEY}
+      - OTTERWIKI_SITE_NAME=${OTTERWIKI_SITE_NAME:-My Wiki}
+      - OTTERWIKI_ADMIN_EMAIL=${OTTERWIKI_ADMIN_EMAIL}
+      - OTTERWIKI_ADMIN_NAME=${OTTERWIKI_ADMIN_NAME}
+      - OTTERWIKI_ADMIN_PASSWORD=${OTTERWIKI_ADMIN_PASSWORD}
+      # WIKI_CHAT_API_URL must be the PUBLIC URL accessible from the browser,
+      # not the internal Docker hostname (http://wiki-api:8000 won't work in browsers).
+      - WIKI_CHAT_API_URL=${WIKI_CHAT_API_URL:-}
+    volumes:
+      - ./wiki-data:/app-data
+      - ./otterwiki/custom:/app/otterwiki/static/custom
+      - ./otterwiki/templates:/app/otterwiki/templates
+    ports:
+      - "${OTTERWIKI_PORT:-8080}:80"
+
+  wiki-api:
+    build: ./wiki-api
+    container_name: wiki-api
+    restart: unless-stopped
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-wiki}
+      - WIKI_GIT_PATH=/wiki-data/repository
+      - WIKI_AUTHOR_NAME=${WIKI_AUTHOR_NAME:-Wiki Bot}
+      - WIKI_AUTHOR_EMAIL=${WIKI_AUTHOR_EMAIL:-wiki@example.com}
+      - WIKI_EMBEDDING_MODEL=${WIKI_EMBEDDING_MODEL:-text-embedding-3-small}
+      - OTTERWIKI_URL=http://otterwiki:80
+    volumes:
+      - ./wiki-data:/wiki-data
+    ports:
+      - "${WIKI_API_PORT:-8000}:8000"
+    depends_on:
+      - qdrant
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: wiki-qdrant
+    restart: unless-stopped
+    volumes:
+      - qdrant_data:/qdrant/storage
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+
+volumes:
+  qdrant_data:

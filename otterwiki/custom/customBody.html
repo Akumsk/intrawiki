@@ -1,0 +1,20 @@
+<div id="wiki-ai-panel" role="dialog" aria-label="AI Assistant">
+    <div id="wiki-ai-header">
+        <span>💬 AI Assistant</span>
+        <button id="wiki-ai-close" onclick="wikiAIChat.toggle()" aria-label="Close">✕</button>
+    </div>
+    <div id="wiki-ai-messages"></div>
+    <div id="wiki-ai-input-area">
+        <input
+            id="wiki-ai-input"
+            type="text"
+            placeholder="Ask a question about the knowledge base..."
+            onkeydown="if(event.key==='Enter' && !this.disabled) wikiAIChat.send()"
+            autocomplete="off"
+        />
+        <button id="wiki-ai-send" onclick="wikiAIChat.send()" aria-label="Send">↑</button>
+    </div>
+</div>
+<button id="wiki-ai-toggle" onclick="wikiAIChat.toggle()" aria-label="AI Assistant" title="AI Assistant">
+    💬
+</button>
