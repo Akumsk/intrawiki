@@ -29,7 +29,7 @@ A chat assistant is available in the bottom-right corner of every page.
 Click the **💬** button to open the chat panel. Ask questions in natural language —
 the assistant searches the knowledge base and returns sourced answers.
 
-> The chat requires `OPENAI_API_KEY` and a running `wiki-api` + `qdrant` service.
+> The chat requires `OPENAI_API_KEY` and a running `wiki-api` service.
 > See the main README for setup instructions.
 
 ## Document Ingestion
@@ -46,7 +46,7 @@ The API will:
 1. Extract text from the document
 2. Structure it into wiki pages via GPT
 3. Write the pages to the git repository
-4. Embed the content in Qdrant for AI search
+4. Make pages available for AI chat grounding
 
 ## Markdown Tips
 

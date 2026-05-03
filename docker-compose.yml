@@ -1,4 +1,3 @@
-version: '3.8'
 services:
   otterwiki:
     build: ./otterwiki
@@ -26,28 +25,33 @@ services:
     restart: unless-stopped
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - QDRANT_URL=http://qdrant:6333
-      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-wiki}
       - WIKI_GIT_PATH=/wiki-data/repository
+      - WIKI_CONTEXT_PATH=/wiki-data/repository
+      - WIKI_LLM_CONTEXT_PATH=/wiki-data/llm-wiki
       - WIKI_AUTHOR_NAME=${WIKI_AUTHOR_NAME:-Wiki Bot}
       - WIKI_AUTHOR_EMAIL=${WIKI_AUTHOR_EMAIL:-wiki@example.com}
-      - WIKI_EMBEDDING_MODEL=${WIKI_EMBEDDING_MODEL:-text-embedding-3-small}
       - OTTERWIKI_URL=http://otterwiki:80
     volumes:
       - ./wiki-data:/wiki-data
     ports:
       - "${WIKI_API_PORT:-8000}:8000"
-    depends_on:
-      - qdrant
 
-  qdrant:
-    image: qdrant/qdrant:latest
-    container_name: wiki-qdrant
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: wiki-openwebui
     restart: unless-stopped
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - RAG_EMBEDDING_ENGINE=openai
+      - RAG_OPENAI_API_KEY=${OPENAI_API_KEY}
     volumes:
-      - qdrant_data:/qdrant/storage
+      - openwebui_data:/app/backend/data
     ports:
-      - "${QDRANT_PORT:-6333}:6333"
+      - "${OPENWEBUI_PORT:-3000}:8080"
+    depends_on:
+      - wiki-api
+    healthcheck:
+      disable: true
 
 volumes:
-  qdrant_data:
+  openwebui_data:

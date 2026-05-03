@@ -2,7 +2,7 @@
 
 Endpoints
 ---------
-GET  /chat     — SSE stream: Qdrant search → GPT answer
+GET  /chat     — SSE stream: local LLM-Wiki search → GPT answer
                  Query params: q (str), browser_url (str, optional)
                  SSE events: sources, token, done, error
 
@@ -18,13 +18,13 @@ import asyncio
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import AsyncGenerator
 
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,18 +35,18 @@ from fastapi.responses import StreamingResponse
 # ---------------------------------------------------------------------------
 
 OPENAI_API_KEY: str = os.environ.get("OPENAI_API_KEY", "")
-QDRANT_URL: str = os.environ.get("QDRANT_URL", "http://qdrant:6333")
-QDRANT_COLLECTION: str = os.environ.get("QDRANT_COLLECTION", "wiki")
 WIKI_GIT_PATH: str = os.environ.get("WIKI_GIT_PATH", "/wiki-data/repository")
+WIKI_CONTEXT_PATH: str = os.environ.get("WIKI_CONTEXT_PATH", "/wiki-data/repository")
+WIKI_LLM_CONTEXT_PATH: str = os.environ.get("WIKI_LLM_CONTEXT_PATH", "/wiki-data/llm-wiki")
 WIKI_AUTHOR_NAME: str = os.environ.get("WIKI_AUTHOR_NAME", "Wiki Bot")
 WIKI_AUTHOR_EMAIL: str = os.environ.get("WIKI_AUTHOR_EMAIL", "wiki@example.com")
-WIKI_EMBEDDING_MODEL: str = os.environ.get("WIKI_EMBEDDING_MODEL", "text-embedding-3-small")
 OTTERWIKI_URL: str = os.environ.get("OTTERWIKI_URL", "http://otterwiki:80")
 
 _CHAT_MODEL = "gpt-4o-mini"
 _STRUCTURER_MODEL = "gpt-4o-mini"
-_VECTOR_SIZE = 1536  # text-embedding-3-small
 _MAX_SEARCH_RESULTS = 5
+_MAX_CONTEXT_CHARS = 12000
+_MAX_SCAN_FILES = 2000
 
 # ---------------------------------------------------------------------------
 # Application
@@ -80,7 +80,7 @@ async def chat(
     q: str = Query(..., description="User question"),
     browser_url: str = Query("", description="Base URL for wiki links in sources"),
 ) -> StreamingResponse:
-    """Stream an AI answer for the given question using Qdrant context."""
+    """Stream an AI answer for the given question using local wiki context."""
 
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
@@ -102,22 +102,17 @@ async def _chat_stream(question: str, browser_url: str) -> AsyncGenerator[str, N
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     try:
-        # 1. Embed the question
-        embedding = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: _embed_text(question)
-        )
-
-        # 2. Search Qdrant
+        # 1. Search local markdown knowledge layers
         hits = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: _search_qdrant(embedding)
+            None, lambda: _search_local_context(question)
         )
 
-        # 3. Emit sources
+        # 2. Emit sources
         sources = _hits_to_sources(hits, browser_url)
         if sources:
             yield _sse({"type": "sources", "sources": sources})
 
-        # 4. Build context and stream GPT answer
+        # 3. Build context and stream GPT answer
         context = _hits_to_context(hits)
         async for token in _stream_gpt(question, context):
             yield _sse({"type": "token", "text": token})
@@ -128,47 +123,106 @@ async def _chat_stream(question: str, browser_url: str) -> AsyncGenerator[str, N
         yield _sse({"type": "error", "message": str(exc)})
 
 
-def _embed_text(text: str) -> list[float]:
-    from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    response = client.embeddings.create(input=[text], model=WIKI_EMBEDDING_MODEL)
-    return response.data[0].embedding
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-zA-Zа-яА-Я0-9]{2,}", text.lower())
 
 
-def _search_qdrant(embedding: list[float]) -> list[Any]:
-    from qdrant_client import QdrantClient
-    qdrant = QdrantClient(url=QDRANT_URL)
-    results = qdrant.search(
-        collection_name=QDRANT_COLLECTION,
-        query_vector=embedding,
-        limit=_MAX_SEARCH_RESULTS,
-        with_payload=True,
-    )
-    return results
+def _extract_title(content: str, fallback: str) -> str:
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            return stripped.lstrip("#").strip() or fallback
+    return fallback
 
 
-def _hits_to_sources(hits: list[Any], browser_url: str) -> list[dict]:
+def _collect_markdown_files() -> list[Path]:
+    paths: list[Path] = []
+    for root in (Path(WIKI_CONTEXT_PATH), Path(WIKI_LLM_CONTEXT_PATH)):
+        if not root.exists() or not root.is_dir():
+            continue
+        for file_path in root.rglob("*.md"):
+            paths.append(file_path)
+            if len(paths) >= _MAX_SCAN_FILES:
+                return paths
+    return paths
+
+
+def _path_to_slug(path: Path) -> str:
+    repo_root = Path(WIKI_CONTEXT_PATH)
+    try:
+        rel = path.relative_to(repo_root)
+    except ValueError:
+        return ""
+    return rel.with_suffix("").as_posix()
+
+
+def _score_content(question_tokens: set[str], content: str) -> float:
+    if not question_tokens:
+        return 0.0
+    content_tokens = _tokenize(content)
+    if not content_tokens:
+        return 0.0
+
+    content_set = set(content_tokens)
+    overlap = question_tokens.intersection(content_set)
+    if not overlap:
+        return 0.0
+
+    # Length-normalized lexical relevance score.
+    return len(overlap) / math.sqrt(len(content_set))
+
+
+def _search_local_context(question: str) -> list[dict]:
+    question_tokens = set(_tokenize(question))
+    hits: list[dict] = []
+
+    for file_path in _collect_markdown_files():
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        score = _score_content(question_tokens, text)
+        if score <= 0:
+            continue
+
+        title = _extract_title(text, file_path.stem.replace("-", " ").title())
+        slug = _path_to_slug(file_path)
+        hits.append(
+            {
+                "score": score,
+                "slug": slug,
+                "title": title,
+                "content": text[:_MAX_CONTEXT_CHARS],
+            }
+        )
+
+    hits.sort(key=lambda item: item["score"], reverse=True)
+    return hits[:_MAX_SEARCH_RESULTS]
+
+
+def _hits_to_sources(hits: list[dict], browser_url: str) -> list[dict]:
     seen: set[str] = set()
     sources = []
     base = browser_url.rstrip("/")
     for hit in hits:
-        payload = hit.payload or {}
-        slug = payload.get("slug", "")
-        title = payload.get("title") or slug
+        slug = hit.get("slug", "")
+        title = hit.get("title") or slug
         if slug and slug not in seen:
             seen.add(slug)
             sources.append({"title": title, "slug": slug, "url": f"{base}/{slug}"})
     return sources
 
 
-def _hits_to_context(hits: list[Any]) -> str:
+def _hits_to_context(hits: list[dict]) -> str:
     parts = []
     for i, hit in enumerate(hits, 1):
-        payload = hit.payload or {}
-        slug = payload.get("slug", "")
-        chunk = payload.get("chunk_text", "")
+        slug = hit.get("slug", "")
+        title = hit.get("title", "")
+        chunk = hit.get("content", "")
         if chunk:
-            parts.append(f"[{i}] {slug}:\n{chunk}")
+            label = slug or title or f"doc-{i}"
+            parts.append(f"[{i}] {label}:\n{chunk}")
     return "\n\n---\n\n".join(parts)
 
 
@@ -178,7 +232,7 @@ async def _stream_gpt(question: str, context: str) -> AsyncGenerator[str, None]:
 
     system_prompt = (
         "You are a helpful wiki assistant. Answer the user's question based on the "
-        "provided knowledge base context. Be concise and accurate. "
+        "provided LLM-Wiki context. Be concise and accurate. "
         "If the context does not contain the answer, say so clearly."
     )
     user_prompt = f"Context from the knowledge base:\n\n{context}\n\n---\n\nQuestion: {question}"
@@ -211,7 +265,7 @@ async def ingest(
     """Ingest a PDF, DOCX, or Markdown file into the wiki.
 
     Extracts text, structures it via LLM, writes Markdown pages to the
-    OtterWiki git volume, and embeds content in Qdrant.
+    OtterWiki git volume.
     """
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
@@ -265,23 +319,6 @@ def _run_ingest_pipeline(content: bytes, filename: str, source_name: str) -> dic
     _update_index(git_root, slug, title, tags, category)
     _append_log(git_root, slug, source_name, pages_created)
     _git_commit(git_root, f"wiki: add {slug} ({source_name})")
-
-    # Step 6: Embed in Qdrant
-    _ensure_qdrant_collection()
-    base_meta = {"title": title, "category": category, "tags": tags, "source_name": source_name}
-    _upsert_embeddings(slug, summary_md, base_meta)
-
-    for entity in entities:
-        entity_slug = entity.get("slug") or ""
-        entity_content = entity.get("content_md") or ""
-        if not entity_slug or not entity_content:
-            continue
-        _upsert_embeddings(entity_slug, entity_content, {
-            **base_meta,
-            "slug": entity_slug,
-            "title": entity.get("title") or entity_slug,
-            "parent_slug": slug,
-        })
 
     otterwiki_url = f"{OTTERWIKI_URL.rstrip('/')}/{slug}"
     return {"slug": slug, "otterwiki_url": otterwiki_url, "pages_created": pages_created}
@@ -431,6 +468,8 @@ def _git_commit(root: Path, message: str) -> None:
     def _run(cmd: list[str]) -> None:
         result = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True)
         if result.returncode != 0:
+            if "nothing to commit" in (result.stdout + result.stderr).lower():
+                return
             raise RuntimeError(
                 f"Git command failed: {' '.join(cmd)}\n{result.stderr}"
             )
@@ -441,76 +480,3 @@ def _git_commit(root: Path, message: str) -> None:
         f"--author={WIKI_AUTHOR_NAME} <{WIKI_AUTHOR_EMAIL}>",
         "-m", message,
     ])
-
-
-# ---------------------------------------------------------------------------
-# Qdrant helpers
-# ---------------------------------------------------------------------------
-
-_MAX_CHUNK_CHARS = 500
-
-
-def _split_chunks(text: str) -> list[str]:
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-    chunks: list[str] = []
-    current = ""
-    for para in paragraphs:
-        if current and len(current) + len(para) + 2 > _MAX_CHUNK_CHARS:
-            chunks.append(current)
-            current = ""
-        if len(para) > _MAX_CHUNK_CHARS:
-            if current:
-                chunks.append(current)
-                current = ""
-            for i in range(0, len(para), _MAX_CHUNK_CHARS):
-                chunks.append(para[i:i + _MAX_CHUNK_CHARS])
-        else:
-            current = (current + "\n\n" + para).strip() if current else para
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _slug_chunk_id(slug: str, chunk_index: int) -> str:
-    name = f"{slug}:{chunk_index}"
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, name))
-
-
-def _ensure_qdrant_collection() -> None:
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import Distance, VectorParams
-
-    qdrant = QdrantClient(url=QDRANT_URL)
-    existing = [c.name for c in qdrant.get_collections().collections]
-    if QDRANT_COLLECTION not in existing:
-        qdrant.create_collection(
-            collection_name=QDRANT_COLLECTION,
-            vectors_config=VectorParams(size=_VECTOR_SIZE, distance=Distance.COSINE),
-        )
-
-
-def _upsert_embeddings(slug: str, content: str, metadata: dict) -> None:
-    from openai import OpenAI
-    from qdrant_client import QdrantClient
-    from qdrant_client.models import PointStruct
-
-    chunks = _split_chunks(content)
-    if not chunks:
-        return
-
-    client = OpenAI(api_key=OPENAI_API_KEY)
-    qdrant = QdrantClient(url=QDRANT_URL)
-
-    response = client.embeddings.create(input=chunks, model=WIKI_EMBEDDING_MODEL)
-    vectors = [item.embedding for item in response.data]
-
-    points = [
-        PointStruct(
-            id=_slug_chunk_id(slug, i),
-            vector=vector,
-            payload={**metadata, "slug": slug, "chunk_index": i, "chunk_text": chunk},
-        )
-        for i, (chunk, vector) in enumerate(zip(chunks, vectors))
-    ]
-
-    qdrant.upsert(collection_name=QDRANT_COLLECTION, points=points)

@@ -1,9 +1,9 @@
 """
 title: Wiki AI Agent
 author: wiki-stack
-version: 0.1.0
+version: 0.2.0
 description: AI assistant that answers questions from your OtterWiki knowledge base.
-  Connects to wiki-api (SSE streaming) and returns sourced answers.
+    Connects to wiki-api (SSE streaming) and returns plain text answers.
 """
 from __future__ import annotations
 
@@ -32,11 +32,7 @@ class Pipe:
     class Valves(BaseModel):
         wiki_api_url: str = Field(
             default="http://wiki-api:8000/chat",
-            description="URL of the wiki-api /chat SSE endpoint.",
-        )
-        wiki_browser_url: str = Field(
-            default="http://localhost:8080",
-            description="Public URL of OtterWiki — used in source links.",
+            description="URL of the wiki-api /chat SSE endpoint (use http://localhost:8000/chat if OpenWebUI runs outside Docker).",
         )
         timeout_seconds: int = Field(
             default=120,
@@ -67,10 +63,7 @@ class Pipe:
         timeout = aiohttp.ClientTimeout(total=self.valves.timeout_seconds)
         params = {
             "q": question,
-            "browser_url": self.valves.wiki_browser_url,
         }
-
-        sources_emitted = False
 
         try:
             async for event in _stream_sse_get(
@@ -80,19 +73,7 @@ class Pipe:
             ):
                 event_type = event.get("type")
 
-                if event_type == "sources":
-                    sources = event.get("sources", [])
-                    if sources and not sources_emitted:
-                        sources_emitted = True
-                        lines = ["**Sources:**"]
-                        for src in sources:
-                            title = src.get("title") or src.get("slug", "")
-                            url = src.get("url", "")
-                            lines.append(f"- [{title}]({url})")
-                        lines.append("")
-                        yield "\n".join(lines) + "\n\n"
-
-                elif event_type == "token":
+                if event_type == "token":
                     text = event.get("text", "")
                     if text:
                         yield text

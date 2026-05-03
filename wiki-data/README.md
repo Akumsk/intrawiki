@@ -40,9 +40,8 @@ llm-wiki/
 ```
 
 **Key idea:** The UX layer (repository/) is for humans; the LLM layer (llm-wiki/) is
-for AI agents. When the AI answers a question, it reads context from Qdrant (which
-was populated from the repository layer). Advanced agents can also read the llm-wiki
-layer to understand the structure and quality of the knowledge base.
+for AI agents. When the AI answers a question, it reads context directly from these
+markdown layers. This keeps the stack simple and aligned with the LLM-Wiki approach.
 
 ---
 

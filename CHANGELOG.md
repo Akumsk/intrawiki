@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Removed Qdrant from runtime architecture and Docker Compose stack
+- Switched `/chat` retrieval to local markdown search over `wiki-data/repository` and `wiki-data/llm-wiki`
+- Simplified `/ingest` pipeline by removing embedding/upsert stage
+- Updated `.env.example`, README, and README.ru to match the current LLM-Wiki workflow
+
 ## [0.1.0] - 2024-01-01
 
 ### Added
